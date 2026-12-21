@@ -20,6 +20,8 @@ namespace VideoDisplayChecker
         private readonly Button browse = new Button();
         private readonly TextBox vlcPath = new TextBox();
         private readonly ComboBox interval = new ComboBox();
+        private readonly CheckBox dailyRestart = new CheckBox();
+        private readonly DateTimePicker restartTime = new DateTimePicker();
         private readonly Label status = new Label();
         private readonly Label count = new Label();
         private readonly ToolTip toolTip = new ToolTip();
@@ -43,12 +45,14 @@ namespace VideoDisplayChecker
             Font = new Font("Segoe UI", 9F);
             AutoScaleMode = AutoScaleMode.Font;
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(720, 530);
-            MinimumSize = new Size(610, 470);
+            ClientSize = new Size(720, 570);
+            MinimumSize = new Size(610, 510);
             BackColor = SystemColors.Window;
             BuildLayout();
             vlcPath.Text = settings.VlcPath;
             interval.SelectedIndex = settings.CheckMinutes == 5 ? 1 : settings.CheckMinutes == 10 ? 2 : 0;
+            dailyRestart.Checked = settings.DailyRestartEnabled;
+            restartTime.Value = DateTime.Today.AddMinutes(settings.DailyRestartMinute);
             RefreshPlaylist();
             SetStatus(warning ?? "Добавьте видео и нажмите СТАРТ.", false);
             watchdog.Updated += OnMonitorUpdate;
@@ -59,12 +63,12 @@ namespace VideoDisplayChecker
 
         private void BuildLayout()
         {
-            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(16), ColumnCount = 1, RowCount = 9 };
+            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(16), ColumnCount = 1, RowCount = 10 };
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            for (int i = 3; i < 9; i++) layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            for (int i = 3; i < 10; i++) layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
             var title = new Label { Text = "VideoLoop", AutoSize = true, Font = new Font(Font.FontFamily, 17F, FontStyle.Bold), Margin = new Padding(0, 0, 0, 12) };
             layout.Controls.Add(title, 0, 0);
@@ -150,6 +154,26 @@ namespace VideoDisplayChecker
             intervalRow.Controls.Add(interval);
             layout.Controls.Add(intervalRow, 0, 5);
 
+            var restartRow = FlowRow();
+            dailyRestart.Name = "DailyRestart";
+            dailyRestart.Text = "Перезапускать VLC ежедневно в";
+            dailyRestart.AutoSize = true;
+            dailyRestart.Margin = new Padding(0, 4, 8, 0);
+            restartTime.Name = "RestartTime";
+            restartTime.Format = DateTimePickerFormat.Custom;
+            restartTime.CustomFormat = "HH:mm";
+            restartTime.ShowUpDown = true;
+            restartTime.Width = 80;
+            dailyRestart.CheckedChanged += delegate { ScheduleChanged(); };
+            restartTime.ValueChanged += delegate { ScheduleChanged(); };
+            restartRow.Controls.Add(dailyRestart);
+            restartRow.Controls.Add(restartTime);
+            layout.Controls.Add(restartRow, 0, 6);
+            string scheduleHint = "По местному времени Windows, только во время показа. Короткий перерыв, затем очередь с начала.\r\n"
+                + "После сна пропущенный более чем на 5 минут перезапуск переносится на следующий день.";
+            toolTip.SetToolTip(dailyRestart, scheduleHint);
+            toolTip.SetToolTip(restartTime, scheduleHint);
+
             var playbackButtons = FlowRow();
             ConfigureButton(start, "СТАРТ", 145);
             ConfigureButton(stop, "СТОП", 145);
@@ -162,19 +186,19 @@ namespace VideoDisplayChecker
             stop.Click += delegate { StopPlayback(); };
             playbackButtons.Controls.Add(start);
             playbackButtons.Controls.Add(stop);
-            layout.Controls.Add(playbackButtons, 0, 6);
+            layout.Controls.Add(playbackButtons, 0, 7);
 
             status.Name = "PlaybackStatus";
             status.AutoEllipsis = true;
             status.Dock = DockStyle.Fill;
             status.Height = 52;
             status.Margin = new Padding(0, 8, 0, 4);
-            layout.Controls.Add(status, 0, 7);
+            layout.Controls.Add(status, 0, 8);
             layout.Controls.Add(new Label
             {
                 Text = "Alt+Tab — перейти к СТОП.  F в VLC — выйти из полного экрана.\r\nОчередь можно менять после остановки. Закрытие программы останавливает показ.",
                 AutoSize = true, ForeColor = SystemColors.GrayText, Margin = new Padding(0, 0, 0, 0)
-            }, 0, 8);
+            }, 0, 9);
             Controls.Add(layout);
             toolTip.SetToolTip(clear, "Удаляет записи из очереди. Видеофайлы остаются на диске.");
             toolTip.SetToolTip(interval, "После вылета VLC восстановление начнётся раньше, по событию завершения процесса.");
@@ -228,6 +252,15 @@ namespace VideoDisplayChecker
             SaveSettings();
         }
 
+        private void ScheduleChanged()
+        {
+            if (!initialized) return;
+            settings.DailyRestartEnabled = dailyRestart.Checked;
+            settings.DailyRestartMinute = restartTime.Value.Hour * 60 + restartTime.Value.Minute;
+            UpdateControls();
+            SaveSettings();
+        }
+
         private void RefreshPlaylist()
         {
             playlist.Rows.Clear();
@@ -243,7 +276,8 @@ namespace VideoDisplayChecker
         private async Task StartPlayback()
         {
             if (running) return;
-            var request = new PlaybackRequest(settings.VlcPath, settings.Videos.ToArray(), settings.CheckMinutes * 60000);
+            var request = new PlaybackRequest(settings.VlcPath, settings.Videos.ToArray(), settings.CheckMinutes * 60000,
+                settings.DailyRestartEnabled ? (int?)settings.DailyRestartMinute : null);
             try { request.Validate(); }
             catch (Exception ex)
             {
@@ -300,6 +334,8 @@ namespace VideoDisplayChecker
         private void UpdateControls()
         {
             add.Enabled = clear.Enabled = browse.Enabled = interval.Enabled = playlist.Enabled = !running;
+            dailyRestart.Enabled = !running;
+            restartTime.Enabled = !running && dailyRestart.Checked;
             clear.Enabled = !running && settings.Videos.Count > 0;
             start.Enabled = !running && settings.Videos.Count > 0;
             stop.Enabled = running && !stopping;

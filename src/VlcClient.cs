@@ -87,6 +87,13 @@ namespace VideoDisplayChecker
         {
             return before >= 0 && after >= 0 && before != after;
         }
+
+        public string Describe()
+        {
+            return string.Format(CultureInfo.InvariantCulture,
+                "Состояние={0}; элемент={1}; время={2}; позиция={3:F6}; видеокадры={4}; аудиобуферы={5}",
+                State, ItemId, Time, Position, DecodedVideo, PlayedAudio);
+        }
     }
 
     internal sealed class VlcClient

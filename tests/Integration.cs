@@ -21,12 +21,13 @@ internal static class Integration
         object gate = new object();
         var options = new MonitorOptions { ProbeMilliseconds = 750, ConfirmationMilliseconds = 1300, RetryMilliseconds = 500,
             MaxRetryMilliseconds = 2000, StartupMilliseconds = 30000, StartupPollMilliseconds = 300 };
+        var localTime = new Tests.TestClock(new DateTime(2026, 12, 21, 0, 59, 50));
         var watchdog = new Watchdog(r =>
         {
             var session = new VlcSession(r, 2000);
             lock (gate) sessions.Add(session);
             return session;
-        }, options);
+        }, options, localTime.Now);
         int healthy = 0;
         watchdog.Updated += (s, e) =>
         {
@@ -41,7 +42,7 @@ internal static class Integration
             unrelated = Process.Start(new ProcessStartInfo
             {
                 FileName = vlcPath, UseShellExecute = false, CreateNoWindow = true,
-                Arguments = "--ignore-config --intf=dummy --no-one-instance --no-media-library"
+                Arguments = "--no-crashdump --ignore-config --intf=dummy --no-one-instance --no-media-library"
             });
             task = watchdog.Start(new PlaybackRequest(vlcPath, new[] { first, second }, 900));
             Tests.Eventually(() => Volatile.Read(ref healthy) >= 1 || task.IsCompleted, 40000, "initial VLC startup");
@@ -109,7 +110,7 @@ internal static class Integration
             }, 15000, "replacement plays");
 
             watchdog.RequestStop();
-            Tests.Assert(task.Wait(12000), "STOP completes");
+            Tests.Assert(task.Wait(35000), "STOP completes");
             Tests.Assert(task.Result.Error == null, "clean stop: " + task.Result.Error);
             Tests.Assert(!unrelated.HasExited, "STOP preserves unrelated VLC");
             int afterStop;
@@ -118,7 +119,7 @@ internal static class Integration
             lock (gate) Tests.Assert(sessions.Count == afterStop, "no resurrection after STOP");
 
             // A single file must wrap too. Reuse the watchdog to check a second START/STOP cycle.
-            task = watchdog.Start(new PlaybackRequest(vlcPath, new[] { first }, 900));
+            task = watchdog.Start(new PlaybackRequest(vlcPath, new[] { first }, 600000, 60));
             VlcSession single = null;
             Tests.Eventually(() => { lock (gate) { if (sessions.Count <= afterStop) return false; single = sessions[sessions.Count - 1]; return true; } }, 10000, "single-file launch");
             double lastPosition = -1;
@@ -139,13 +140,35 @@ internal static class Integration
                 Thread.Sleep(250);
             }
             Tests.Assert(wrapped, "single file loops");
+
+            int beforeSchedule;
+            lock (gate) beforeSchedule = sessions.Count;
+            int healthyBeforeSchedule = Volatile.Read(ref healthy);
+            int previousId = single.ProcessId;
+            localTime.Set(new DateTime(2026, 12, 21, 1, 0, 0));
+            Tests.Eventually(() =>
+            {
+                lock (gate) return sessions.Count == beforeSchedule + 1 && Volatile.Read(ref healthy) > healthyBeforeSchedule;
+            }, 35000, "daily restart at 01:00 despite a ten-minute check interval");
+            VlcSession scheduled;
+            lock (gate) scheduled = sessions[sessions.Count - 1];
+            bool oldStillRunning;
+            try
+            {
+                using (var old = Process.GetProcessById(previousId)) oldStillRunning = !old.HasExited;
+            }
+            catch (ArgumentException) { oldStillRunning = false; }
+            Tests.Assert(!oldStillRunning, "scheduled restart first closes the old process");
+            PlayerStatus scheduledStatus = scheduled.Read(CancellationToken.None);
+            Tests.Assert(scheduledStatus.State == "playing" && scheduledStatus.Fullscreen, "scheduled replacement plays fullscreen");
+            Tests.Assert(!unrelated.HasExited, "night restart preserves independent VLC");
             watchdog.RequestStop();
-            Tests.Assert(task.Wait(12000) && task.Result.Error == null, "second STOP succeeds");
+            Tests.Assert(task.Wait(35000) && task.Result.Error == null, "second STOP succeeds");
         }
         finally
         {
             watchdog.RequestStop();
-            if (task != null) task.Wait(12000);
+            if (task != null) task.Wait(35000);
             if (unrelated != null)
             {
                 if (!unrelated.HasExited) { unrelated.Kill(); unrelated.WaitForExit(5000); }

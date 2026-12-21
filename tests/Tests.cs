@@ -11,7 +11,7 @@ using System.Windows.Forms;
 using System.Xml;
 using VideoDisplayChecker;
 
-internal static class Tests
+internal static partial class Tests
 {
     private static int passed;
     internal static string Scratch;
@@ -39,7 +39,15 @@ internal static class Tests
                 Check("Crash recovery closes only the owned session", CrashRecovery);
                 Check("STOP during process creation cannot restart VLC", StopDuringCreation);
                 Check("STOP aborts an in-flight request", StopDuringRequest);
-                Check("Frozen playback reaches a bounded recovery limit", FrozenPlayback);
+                Check("Frozen playback recovers after a cooldown", FrozenPlayback);
+                Check("STOP cancels the cooldown", StopDuringCooldown);
+                Check("Shutdown failures retain ownership and retry", CloseFailures);
+                Check("STOP during shutdown cannot launch a replacement", StopDuringClose);
+                Check("A surviving process remains owned across STOP/START", RetainedProcess);
+                Check("Daily schedule handles midnight and clock changes", ScheduleDates);
+                Check("Scheduled restart is independent of check interval", ScheduledRestart);
+                Check("STOP cancels an already due scheduled restart", StopDuringSchedule);
+                Check("Hourly diagnostics do not restart playback", DiagnosticSampling);
                 Check("Missing videos fail before launching VLC", MissingFile);
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
@@ -134,13 +142,14 @@ internal static class Tests
         var request = new PlaybackRequest("vlc.exe", files, 60000);
         files[0] = "changed";
         Assert(request.Videos[0] == path, "playlist snapshot is independent");
+        Assert(VlcSession.Arguments(12345, "test", path).Contains("--no-crashdump "), "crash prompt must not block HTTP startup");
     }
 
     private static void Settings()
     {
         string dir = Path.Combine(Scratch, "settings");
         var store = new SettingsStore(dir);
-        var settings = new AppSettings { CheckMinutes = 99, VlcPath = "vlc" };
+        var settings = new AppSettings { CheckMinutes = 99, VlcPath = "vlc", DailyRestartMinute = 1440 };
         string video = Path.Combine(Scratch, "Тест.mp4");
         settings.Videos.Add(video);
         settings.Videos.Add(video.ToUpperInvariant());
@@ -149,19 +158,28 @@ internal static class Tests
         string warning;
         var loaded = store.Load(out warning);
         Assert(loaded.CheckMinutes == 1 && loaded.Videos.Count == 1 && warning == null, "normalize invalid settings");
+        Assert(!loaded.DailyRestartEnabled && loaded.DailyRestartMinute == 60, "safe schedule defaults");
         loaded.CheckMinutes = 5;
+        loaded.DailyRestartEnabled = true;
+        loaded.DailyRestartMinute = 95;
         store.Save(loaded);
         Assert(store.Load(out warning).CheckMinutes == 5, "replace primary settings");
+        var scheduled = store.Load(out warning);
+        Assert(scheduled.DailyRestartEnabled && scheduled.DailyRestartMinute == 95, "persist schedule");
         File.WriteAllText(Path.Combine(dir, "settings.xml"), "broken XML");
         loaded = store.Load(out warning);
         Assert(loaded.CheckMinutes == 1 && loaded.Videos.Count == 1 && warning != null, "recover previous settings");
+        File.WriteAllText(Path.Combine(dir, "settings.xml"), "<AppSettings><CheckMinutes>5</CheckMinutes><Videos /></AppSettings>");
+        loaded = store.Load(out warning);
+        Assert(warning == null && !loaded.DailyRestartEnabled && loaded.DailyRestartMinute == 60, "1.0 settings migrate without enabling restarts");
     }
 
     internal static MonitorOptions FastOptions()
     {
         return new MonitorOptions { StartupMilliseconds = 1000, StartupPollMilliseconds = 5, ProbeMilliseconds = 10,
             ConfirmationMilliseconds = 15, RetryMilliseconds = 20, MaxRetryMilliseconds = 80,
-            RestartWindowMilliseconds = 10000, MaxRestarts = 2 };
+            RestartWindowMilliseconds = 10000, MaxRestarts = 2, CooldownMilliseconds = 100,
+            CloseRetryMilliseconds = 20, SchedulePollMilliseconds = 10 };
     }
 
     private static PlaybackRequest FakeRequest(int interval)
@@ -277,12 +295,33 @@ internal static class Tests
     private static void FrozenPlayback()
     {
         var sessions = new List<FakeSession>();
-        var watchdog = new Watchdog(r => { var s = new FakeSession { FreezeAfterRead = 3 }; sessions.Add(s); return s; }, FastOptions());
+        int created = 0, healthy = 0, cooldowns = 0;
+        var clock = Stopwatch.StartNew();
+        long cooldownAt = -1, resumedAt = -1;
+        var watchdog = new Watchdog(r =>
+        {
+            int attempt = Interlocked.Increment(ref created);
+            if (attempt == 4) resumedAt = clock.ElapsedMilliseconds;
+            var s = new FakeSession { FreezeAfterRead = attempt <= 3 ? 3 : 0 };
+            sessions.Add(s);
+            return s;
+        }, FastOptions());
+        watchdog.Updated += (s, e) =>
+        {
+            if (e.Message.StartsWith("Частые сбои."))
+            {
+                cooldownAt = clock.ElapsedMilliseconds;
+                Interlocked.Increment(ref cooldowns);
+            }
+            if (e.Healthy) Interlocked.Increment(ref healthy);
+        };
         Task<RunResult> task = watchdog.Start(FakeRequest(10));
         try
         {
-            Assert(task.Wait(5000), "bounded retry completion");
-            Assert(task.Result.Error != null && sessions.Count == 3 && sessions.All(s => s.Disposed), "two restarts then explicit failure");
+            Eventually(() => Volatile.Read(ref healthy) > 0, 4000, "recovery after cooldown");
+            Stop(watchdog, task);
+            Assert(cooldowns == 1 && created == 4 && resumedAt - cooldownAt >= 90, "cooldown actually delays the next launch");
+            Assert(sessions.All(s => s.Disposed), "failed sessions cleaned up");
         }
         finally { watchdog.RequestStop(); task.Wait(3000); }
     }
@@ -317,7 +356,8 @@ internal static class Tests
         store.Save(new AppSettings { VlcPath = request.VlcPath, Videos = new List<string> { request.Videos[0], request.Videos[0] + ".second" } });
         File.WriteAllText(request.Videos[0] + ".second", "fixture");
         var session = new FakeSession();
-        var watchdog = new Watchdog(r => session, FastOptions());
+        PlaybackRequest captured = null;
+        var watchdog = new Watchdog(r => { captured = r; return session; }, FastOptions());
         Exception failure = null;
         using (var form = new MainForm(store, watchdog))
         {
@@ -329,21 +369,29 @@ internal static class Tests
                     var start = (Button)form.Controls.Find("StartPlayback", true)[0];
                     var stop = (Button)form.Controls.Find("StopPlayback", true)[0];
                     var clear = (Button)form.Controls.Find("ClearPlaylist", true)[0];
+                    var daily = (CheckBox)form.Controls.Find("DailyRestart", true)[0];
+                    var time = (DateTimePicker)form.Controls.Find("RestartTime", true)[0];
                     Assert(grid.Rows.Count == 2 && start.Enabled && !stop.Enabled, "initial UI");
+                    Assert(!daily.Checked && !time.Enabled && time.Value.Hour == 1, "schedule is opt-in at 01:00");
+                    daily.Checked = true;
+                    time.Value = DateTime.Today.AddHours(2).AddMinutes(35);
                     typeof(DataGridView).GetMethod("OnCellContentClick", BindingFlags.Instance | BindingFlags.NonPublic)
                         .Invoke(grid, new object[] { new DataGridViewCellEventArgs(1, 0) });
                     Assert(grid.Rows.Count == 1 && File.Exists(request.Videos[0]), "per-item deletion leaves video file");
                     start.PerformClick();
                     await WaitUi(() => session.Reads > 2, "started");
                     Assert(!start.Enabled && stop.Enabled && !grid.Enabled && !clear.Enabled, "queue is locked");
+                    Assert(!daily.Enabled && !time.Enabled && captured.DailyRestartMinute == 155, "schedule is locked and passed to worker");
                     if (closeDuringPlayback) { form.Close(); return; }
                     stop.PerformClick();
                     await WaitUi(() => start.Enabled, "stopped");
                     Assert(session.Disposed && grid.Enabled && !stop.Enabled, "STOP cleans up and unlocks UI");
+                    Assert(daily.Enabled && time.Enabled, "schedule unlocked after STOP");
                     clear.PerformClick();
                     Assert(grid.Rows.Count == 0 && !start.Enabled, "clear disables START");
                     string warning;
                     Assert(store.Load(out warning).Videos.Count == 0, "clear persisted");
+                    Assert(store.Load(out warning).DailyRestartMinute == 155 && store.Load(out warning).DailyRestartEnabled, "schedule UI persisted");
                 }
                 catch (Exception ex) { failure = ex; }
                 form.Close();
@@ -366,6 +414,12 @@ internal static class Tests
         public volatile bool Exited;
         public volatile bool Disposed;
         public int Reads;
+        public int CloseAttempts;
+        public int CloseFailures;
+        public int CloseExceptions;
+        public volatile bool CannotClose;
+        public int DiagnosticCalls;
+        public Action<CancellationToken> Closing;
         public readonly List<string> Commands = new List<string>();
         public bool HasExited { get { return Exited; } }
 
@@ -396,6 +450,24 @@ internal static class Tests
             return Exited;
         }
 
-        public void Dispose() { Disposed = true; }
+        public bool TryClose(CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            Interlocked.Increment(ref CloseAttempts);
+            if (Closing != null) Closing(token);
+            if (CloseExceptions > 0) { CloseExceptions--; throw new IOException("test close failed"); }
+            if (CannotClose) return false;
+            if (CloseFailures > 0) { CloseFailures--; return false; }
+            Exited = true;
+            return true;
+        }
+
+        public void LogDiagnostics(string reason) { Interlocked.Increment(ref DiagnosticCalls); }
+
+        public void Dispose()
+        {
+            Assert(Exited, "cannot discard the handle of a live process");
+            Disposed = true;
+        }
     }
 }

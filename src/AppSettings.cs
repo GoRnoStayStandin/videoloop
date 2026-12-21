@@ -12,18 +12,22 @@ namespace VideoDisplayChecker
     {
         public string VlcPath { get; set; }
         public int CheckMinutes { get; set; }
+        public bool DailyRestartEnabled { get; set; }
+        public int DailyRestartMinute { get; set; }
         public List<string> Videos { get; set; }
 
         public AppSettings()
         {
             VlcPath = "";
             CheckMinutes = 1;
+            DailyRestartMinute = 60;
             Videos = new List<string>();
         }
 
         public void Normalize()
         {
             if (CheckMinutes != 1 && CheckMinutes != 5 && CheckMinutes != 10) CheckMinutes = 1;
+            if (DailyRestartMinute < 0 || DailyRestartMinute >= 1440) DailyRestartMinute = 60;
             VlcPath = VlcPath ?? "";
             var unique = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var valid = new List<string>();

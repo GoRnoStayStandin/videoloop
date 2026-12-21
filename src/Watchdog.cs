@@ -10,14 +10,18 @@ namespace VideoDisplayChecker
 {
     internal sealed class MonitorOptions
     {
-        public int StartupMilliseconds = 45000;
+        public int StartupMilliseconds = 90000;
         public int StartupPollMilliseconds = 1000;
-        public int ProbeMilliseconds = 3000;
-        public int ConfirmationMilliseconds = 4700;
+        public int ProbeMilliseconds = 5000;
+        public int ConfirmationMilliseconds = 10000;
         public int RetryMilliseconds = 5000;
         public int MaxRetryMilliseconds = 60000;
         public int RestartWindowMilliseconds = 600000;
         public int MaxRestarts = 5;
+        public int CooldownMilliseconds = 300000;
+        public int CloseRetryMilliseconds = 60000;
+        public int SchedulePollMilliseconds = 1000;
+        public int DiagnosticsMilliseconds = 3600000;
     }
 
     internal sealed class MonitorUpdate : EventArgs
@@ -38,16 +42,20 @@ namespace VideoDisplayChecker
         private readonly object gate = new object();
         private readonly Func<PlaybackRequest, IPlayerSession> createSession;
         private readonly MonitorOptions options;
+        private readonly Func<DateTime> localNow;
+        // Retained across STOP/START if Windows has not finished terminating VLC.
+        private IPlayerSession ownedSession;
         private CancellationTokenSource cancellation;
         private Task<RunResult> worker;
         public event EventHandler<MonitorUpdate> Updated;
 
-        public Watchdog() : this(r => new VlcSession(r, 3000), new MonitorOptions()) { }
+        public Watchdog() : this(r => new VlcSession(r, 10000), new MonitorOptions()) { }
 
-        internal Watchdog(Func<PlaybackRequest, IPlayerSession> factory, MonitorOptions options)
+        internal Watchdog(Func<PlaybackRequest, IPlayerSession> factory, MonitorOptions options, Func<DateTime> localNow = null)
         {
             createSession = factory;
             this.options = options;
+            this.localNow = localNow ?? (() => DateTime.Now);
         }
 
         public Task<RunResult> Start(PlaybackRequest request)
@@ -76,50 +84,77 @@ namespace VideoDisplayChecker
             CancellationToken token = source.Token;
             var restarts = new Queue<long>();
             var clock = Stopwatch.StartNew();
+            var schedule = new DailyRestart(request.DailyRestartMinute, localNow());
             string finalError = null;
             try
             {
                 SetThreadExecutionState(0x80000003); // System + display, for this worker only.
-                Log.Write("Показ запущен. Видео: " + request.Videos.Length + ".");
+                Log.Write("VideoLoop " + typeof(Watchdog).Assembly.GetName().Version + ". Показ запущен. Видео: " + request.Videos.Length
+                    + "; ежедневный перезапуск=" + (request.DailyRestartMinute.HasValue
+                        ? TimeSpan.FromMinutes(request.DailyRestartMinute.Value).ToString(@"hh\:mm") : "отключён"));
                 while (true)
                 {
                     token.ThrowIfCancellationRequested();
-                    IPlayerSession session = null;
+                    CloseOwned(token);
                     Exception failure = null;
                     try
                     {
+                        request.Validate();
                         Publish("Запуск VLC…", false);
-                        session = createSession(request);
+                        ownedSession = createSession(request);
                         // STOP may have arrived while Process.Start was running.
                         token.ThrowIfCancellationRequested();
-                        WaitForReady(session, token);
+                        WaitForReady(ownedSession, token);
+                        schedule.AfterLaunch(localNow());
+                        ownedSession.LogDiagnostics("запуск");
+                        long nextDiagnostics = clock.ElapsedMilliseconds + options.DiagnosticsMilliseconds;
                         while (true)
                         {
-                            Check(session, token);
-                            if (session.Wait(request.IntervalMilliseconds, token)) throw new IOException("VLC завершился.");
+                            if (schedule.TakeDue(localNow())) break;
+                            Check(ownedSession, token);
+                            if (clock.ElapsedMilliseconds >= nextDiagnostics)
+                            {
+                                ownedSession.LogDiagnostics("часовой замер");
+                                nextDiagnostics = clock.ElapsedMilliseconds + options.DiagnosticsMilliseconds;
+                            }
+                            if (WaitForCheck(ownedSession, request, schedule, token)) break;
                         }
+                        Publish("Плановый перезапуск VLC…", false);
+                        Log.Write("Плановый ежедневный перезапуск VLC.");
+                        ownedSession.LogDiagnostics("плановый перезапуск");
                     }
                     catch (OperationCanceledException) { throw; }
                     catch (UnsupportedVlcException) { throw; }
-                    catch (Exception ex) { failure = ex; }
-                    finally
+                    catch (Exception ex)
                     {
-                        // Cleanup must finish before any new instance can be created.
-                        if (session != null) session.Dispose();
+                        failure = ex;
+                        // Record the primary failure before cleanup, which can fail independently.
+                        Log.Write("Восстановление VLC: " + ex);
+                        if (ownedSession != null) ownedSession.LogDiagnostics("сбой");
                     }
 
                     token.ThrowIfCancellationRequested();
+                    CloseOwned(token);
+                    if (failure == null) continue;
+
                     long now = clock.ElapsedMilliseconds;
                     while (restarts.Count > 0 && now - restarts.Peek() > options.RestartWindowMilliseconds) restarts.Dequeue();
+                    int delay;
                     if (restarts.Count >= options.MaxRestarts)
-                        throw new IOException("Слишком много сбоев подряд. Проверьте видео и VLC, затем нажмите СТАРТ. Последняя ошибка: " + failure.Message);
-                    restarts.Enqueue(now);
-                    int delay = (int)Math.Min((long)options.MaxRetryMilliseconds, (long)options.RetryMilliseconds << Math.Min(restarts.Count - 1, 8));
-                    Log.Write("Восстановление VLC: " + failure.Message);
-                    Publish("Восстановление через " + Math.Max(1, delay / 1000) + " сек. " + failure.Message, false);
+                    {
+                        delay = options.CooldownMilliseconds;
+                        restarts.Clear();
+                        Log.Write("Частые сбои: перерыв перед повторной попыткой, " + delay / 1000 + " сек.");
+                        Publish("Частые сбои. Повторная попытка через " + Math.Max(1, delay / 1000)
+                            + " сек.\r\n" + failure.Message, false);
+                    }
+                    else
+                    {
+                        restarts.Enqueue(now);
+                        delay = (int)Math.Min((long)options.MaxRetryMilliseconds, (long)options.RetryMilliseconds << Math.Min(restarts.Count - 1, 8));
+                        Publish("Восстановление через " + Math.Max(1, delay / 1000) + " сек. " + failure.Message, false);
+                    }
                     if (token.WaitHandle.WaitOne(delay)) token.ThrowIfCancellationRequested();
-                    // A disappeared drive/file is reported instead of repeatedly opening an empty playlist.
-                    request.Validate();
                 }
             }
             catch (OperationCanceledException) { }
@@ -130,6 +165,14 @@ namespace VideoDisplayChecker
             }
             finally
             {
+                // STOP is bounded, even if Windows cannot terminate a stuck driver/process.
+                // Keep ownership on failure so a subsequent START cannot launch a duplicate.
+                if (!TryCloseOwned(CancellationToken.None))
+                {
+                    finalError = "Контроль отключён, но VLC пока не завершился. Следующий СТАРТ повторит завершение; "
+                        + "при необходимости закройте VLC в диспетчере задач или перезагрузите компьютер.";
+                    Log.Write(finalError);
+                }
                 SetThreadExecutionState(0x80000000);
                 lock (gate)
                 {
@@ -139,6 +182,51 @@ namespace VideoDisplayChecker
                 Log.Write("Контроль остановлен.");
             }
             return new RunResult(finalError);
+        }
+
+        private bool TryCloseOwned(CancellationToken token)
+        {
+            if (ownedSession == null) return true;
+            try
+            {
+                if (!ownedSession.TryClose(token)) return false;
+                ownedSession.Dispose();
+                ownedSession = null;
+                return true;
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex)
+            {
+                Log.Write("Ошибка завершения VLC, процесс остаётся под контролем: " + ex);
+                return false;
+            }
+        }
+
+        private void CloseOwned(CancellationToken token)
+        {
+            while (!TryCloseOwned(token))
+            {
+                Log.Write("VLC ещё не завершился. Новый экземпляр ожидает завершения предыдущего.");
+                Publish("Ожидание завершения VLC. Повторная попытка через "
+                    + Math.Max(1, options.CloseRetryMilliseconds / 1000) + " сек.", false);
+                if (token.WaitHandle.WaitOne(options.CloseRetryMilliseconds)) token.ThrowIfCancellationRequested();
+            }
+        }
+
+        private bool WaitForCheck(IPlayerSession session, PlaybackRequest request, DailyRestart schedule, CancellationToken token)
+        {
+            var wait = Stopwatch.StartNew();
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                if (schedule.TakeDue(localNow())) return true;
+                long remaining = request.IntervalMilliseconds - wait.ElapsedMilliseconds;
+                if (remaining <= 0) return false;
+                int sleep = (int)Math.Min(remaining, request.DailyRestartMinute.HasValue
+                    ? options.SchedulePollMilliseconds : request.IntervalMilliseconds);
+                // Schedule wake-ups do not send HTTP requests to VLC.
+                WaitAlive(session, sleep, token);
+            }
         }
 
         private void WaitForReady(IPlayerSession session, CancellationToken token)
@@ -159,8 +247,12 @@ namespace VideoDisplayChecker
                     // The HTTP endpoint can become ready before VLC has parsed the
                     // M3U8. pl_play during that window can interrupt playlist loading.
                     // Give decoding its own startup grace period as well.
-                    if (status.State == "paused" && status.ItemId != "-1") return;
-                    if (previous != null && PlayerStatus.HasProgress(previous, status)) return;
+                    if ((status.State == "paused" && status.ItemId != "-1")
+                        || (previous != null && PlayerStatus.HasProgress(previous, status)))
+                    {
+                        Log.Write("VLC готов. Версия=" + status.Version + "; " + status.Describe());
+                        return;
+                    }
                     previous = status;
                 }
                 catch (OperationCanceledException) { throw; }
@@ -225,7 +317,7 @@ namespace VideoDisplayChecker
                 before = after;
                 Publish("Проверка продвижения видео…", false);
             }
-            throw new IOException("Воспроизведение не продвигается.");
+            throw new IOException("Воспроизведение не продвигается. " + before.Describe());
         }
 
         private PlayerStatus ReadWithRetry(IPlayerSession session, CancellationToken token)

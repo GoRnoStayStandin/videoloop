@@ -15,6 +15,8 @@ namespace VideoDisplayChecker
         PlayerStatus Read(CancellationToken token);
         PlayerStatus Command(string command, CancellationToken token);
         bool Wait(int milliseconds, CancellationToken token);
+        bool TryClose(CancellationToken token);
+        void LogDiagnostics(string reason);
     }
 
     internal sealed class PlaybackRequest
@@ -22,12 +24,14 @@ namespace VideoDisplayChecker
         public readonly string VlcPath;
         public readonly string[] Videos;
         public readonly int IntervalMilliseconds;
+        public readonly int? DailyRestartMinute;
 
-        public PlaybackRequest(string vlcPath, string[] videos, int intervalMilliseconds)
+        public PlaybackRequest(string vlcPath, string[] videos, int intervalMilliseconds, int? dailyRestartMinute = null)
         {
             VlcPath = vlcPath;
             Videos = (string[])videos.Clone();
             IntervalMilliseconds = intervalMilliseconds;
+            DailyRestartMinute = dailyRestartMinute;
         }
 
         public void Validate()
@@ -36,6 +40,8 @@ namespace VideoDisplayChecker
                 throw new InvalidOperationException("Укажите существующий файл vlc.exe.");
             if (Videos.Length == 0) throw new InvalidOperationException("Добавьте хотя бы одно видео.");
             if (IntervalMilliseconds < 1) throw new InvalidOperationException("Некорректный интервал проверки.");
+            if (DailyRestartMinute.HasValue && (DailyRestartMinute.Value < 0 || DailyRestartMinute.Value >= 1440))
+                throw new InvalidOperationException("Некорректное время ежедневного перезапуска.");
             foreach (string video in Videos)
                 if (!File.Exists(video)) throw new InvalidOperationException("Видео недоступно: " + video);
         }
@@ -48,6 +54,8 @@ namespace VideoDisplayChecker
         private readonly string playlistPath;
         private readonly VlcClient client;
         private bool disposed;
+        private bool closeRequested;
+        private readonly Stopwatch uptime = Stopwatch.StartNew();
         internal int ProcessId { get { return process.Id; } }
 
         public VlcSession(PlaybackRequest request, int requestTimeout)
@@ -71,6 +79,7 @@ namespace VideoDisplayChecker
             {
                 File.WriteAllText(playlistPath, MakePlaylist(request.Videos), new UTF8Encoding(false));
                 if (!process.Start()) throw new InvalidOperationException("Не удалось запустить VLC.");
+                Log.Write("Запущен VLC. PID=" + process.Id + "; порт=" + port + "; путь=" + request.VlcPath);
             }
             catch
             {
@@ -92,7 +101,8 @@ namespace VideoDisplayChecker
 
         internal static string Arguments(int port, string password, string playlist)
         {
-            return "--intf=qt --extraintf=http --http-host=127.0.0.1 --http-port=" + port.ToString(CultureInfo.InvariantCulture)
+            // VLC's crash report dialog precedes HTTP initialization and blocks unattended recovery.
+            return "--no-crashdump --intf=qt --extraintf=http --http-host=127.0.0.1 --http-port=" + port.ToString(CultureInfo.InvariantCulture)
                 + " --http-password=" + password
                 + " --no-one-instance --no-one-instance-when-started-from-file"
                 + " --fullscreen --no-video-on-top --no-video-wallpaper"
@@ -128,8 +138,14 @@ namespace VideoDisplayChecker
 
         private void OnExited(object sender, EventArgs args)
         {
-            try { exited.Set(); }
+            try
+            {
+                Log.Write("VLC завершён. PID=" + process.Id + "; код=0x"
+                    + process.ExitCode.ToString("X8", CultureInfo.InvariantCulture) + "; работал=" + uptime.Elapsed);
+                exited.Set();
+            }
             catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
         }
 
         public bool HasExited
@@ -151,35 +167,48 @@ namespace VideoDisplayChecker
             return result == 1;
         }
 
+        public void LogDiagnostics(string reason)
+        {
+            PlaybackDiagnostics.Write(process, uptime.Elapsed, reason);
+        }
+
+        public bool TryClose(CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (HasExited) return true;
+            if (!closeRequested)
+            {
+                closeRequested = true;
+                Log.Write("Закрытие VLC. PID=" + process.Id);
+                try { process.CloseMainWindow(); }
+                catch (InvalidOperationException) { }
+                catch (System.ComponentModel.Win32Exception ex) { Log.Write("Закрытие окна VLC: " + ex.Message); }
+                if (Wait(15000, token) || HasExited) return true;
+            }
+            token.ThrowIfCancellationRequested();
+            // Keep the original Process handle until exit is confirmed. Never kill by name.
+            try
+            {
+                if (HasExited) return true;
+                Log.Write("Принудительное завершение VLC. PID=" + process.Id);
+                process.Kill();
+            }
+            catch (InvalidOperationException) { return HasExited; }
+            catch (System.ComponentModel.Win32Exception ex) { Log.Write("Завершение VLC: " + ex.Message); return HasExited; }
+            return Wait(15000, token) || HasExited;
+        }
+
         public void Dispose()
         {
             if (disposed) return;
+            if (!HasExited) throw new InvalidOperationException("VLC ещё работает; дескриптор процесса сохранён.");
             disposed = true;
-            try
-            {
-                if (!HasExited)
-                {
-                    // Only our Process handle is ever closed/killed, never all vlc.exe processes.
-                    try { process.CloseMainWindow(); }
-                    catch (InvalidOperationException) { }
-                    catch (System.ComponentModel.Win32Exception ex) { Log.Write("Закрытие окна VLC: " + ex.Message); }
-                    if (!process.WaitForExit(4000))
-                    {
-                        try { process.Kill(); }
-                        catch (InvalidOperationException) { }
-                        if (!process.WaitForExit(4000)) throw new IOException("Не удалось завершить управляемый VLC.");
-                    }
-                }
-            }
-            finally
-            {
-                process.Exited -= OnExited;
-                process.Dispose();
-                exited.Dispose();
-                try { if (File.Exists(playlistPath)) File.Delete(playlistPath); }
-                catch (IOException ex) { Log.Write(ex.Message); }
-                catch (UnauthorizedAccessException ex) { Log.Write(ex.Message); }
-            }
+            process.Exited -= OnExited;
+            process.Dispose();
+            exited.Dispose();
+            try { if (File.Exists(playlistPath)) File.Delete(playlistPath); }
+            catch (IOException ex) { Log.Write(ex.Message); }
+            catch (UnauthorizedAccessException ex) { Log.Write(ex.Message); }
         }
     }
 }
